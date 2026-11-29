@@ -65,11 +65,24 @@ class CaseBody(CustomerRead):
         "SUSPECTED_FRAUD",
         "DOCUMENT_ANOMALY",
         "OTHER",
+        "TRANSACTION_DISPUTE",
     ]
     priority: Literal["LOW", "NORMAL", "HIGH"]
     summary: str = Field(min_length=5, max_length=1000)
     related_application_id: str | None = None
+    related_transaction_id: str | None = Field(
+        default=None,
+        pattern=r"^NXT-[0-9]{6}-[0-9]{4}$",
+        exclude_if=lambda value: value is None,
+        description="Required for a transaction dispute. Use a posted transaction ID.",
+    )
     channel: Literal["ASSISTANT"] = "ASSISTANT"
+
+    @model_validator(mode="after")
+    def transaction_link_matches_category(self) -> CaseBody:
+        if (self.category == "TRANSACTION_DISPUTE") != (self.related_transaction_id is not None):
+            raise ValueError("A transaction ID is required only for transaction disputes")
+        return self
 
 
 class NoteBody(BaseModel):

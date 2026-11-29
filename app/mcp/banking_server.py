@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from secrets import compare_digest
 from typing import Any
 
@@ -42,6 +42,7 @@ def build_banking_server(
     *,
     session_provider: Callable[[], tuple[ValidationAccess, str | None]] | None = None,
     lifespan: Lifespan | None = None,
+    approval_provider: Callable[[str, str], Awaitable[bool]] | None = None,
 ) -> FastMCP:
     """Bind a trusted session scope; no tool can supply its own permissions or grant."""
     server = FastMCP(
@@ -59,8 +60,13 @@ def build_banking_server(
                 "the server's BANKING_MCP_CUSTOMER_IDS; restart the server after configuring it."
             )
 
-    def approve(tool: str, request: Any) -> None:
+    async def approve(tool: str, request: Any) -> None:
         current_grant = grant if session_provider is None else session_provider()[1]
+        if approval_provider is not None:
+            arguments = request.model_dump(mode="json")
+            if not await approval_provider(tool, json.dumps(arguments, indent=2, sort_keys=True)):
+                raise ToolError("Banking write was not approved. No request was submitted.")
+            current_grant = write_grant(tool, arguments)
         if current_grant is None or not compare_digest(
             current_grant, write_grant(tool, request.model_dump(mode="json"))
         ):
@@ -132,7 +138,7 @@ def build_banking_server(
             row.get("account_id") == request.account_id for row in owned.accounts
         ):
             raise ToolError("Account access is not authorized")
-        params = {"limit": str(request.limit)}
+        params = {"limit": str(request.limit), "customer_id": request.customer_id}
         for key, value in {
             "from": request.from_date,
             "to": request.to_date,
@@ -151,7 +157,9 @@ def build_banking_server(
 
     async def owned_case(request: CaseRead) -> BankingResult:
         authorize(request.customer_id)
-        result = await exchange("GET", f"v1/cases/{request.case_id}")
+        result = await exchange(
+            "GET", f"v1/cases/{request.case_id}", params={"customer_id": request.customer_id}
+        )
         if result.status_code < 300 and (
             result.body.get("customer_id") != request.customer_id
             or result.body.get("case_id") != request.case_id
@@ -169,7 +177,7 @@ def build_banking_server(
     async def create_case(request: CaseWrite) -> BankingResult:
         """Create an exactly granted case with an unchanged operation key."""
         authorize(request.payload.customer_id)
-        approve("create_case", request)
+        await approve("create_case", request)
         return await exchange(
             "POST",
             "v1/cases",
@@ -181,7 +189,7 @@ def build_banking_server(
         tool: str, request: NoteWrite | EscalationWrite, suffix: str
     ) -> BankingResult:
         authorize(request.customer_id)
-        approve(tool, request)
+        await approve(tool, request)
         existing = await owned_case(
             CaseRead(customer_id=request.customer_id, case_id=request.case_id)
         )
@@ -190,6 +198,7 @@ def build_banking_server(
         return await exchange(
             "POST",
             f"v1/cases/{request.case_id}/{suffix}",
+            params={"customer_id": request.customer_id},
             json=request.payload.model_dump(mode="json"),
             headers={"Idempotency-Key": request.idempotency_key},
         )
@@ -208,7 +217,7 @@ def build_banking_server(
     async def create_service_request(request: ServiceWrite) -> BankingResult:
         """Submit the exact service proposal granted by the trusted approved-action path."""
         authorize(request.payload.customer_id)
-        approve("create_service_request", request)
+        await approve("create_service_request", request)
         result = await exchange(
             "POST",
             "v1/service-requests",

@@ -9,6 +9,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.models.banking import BankError, BankSettings, get_bank_settings
 from app.models.banking_mcp import CaseBody, EscalationBody, NoteBody
@@ -16,6 +17,7 @@ from app.models.validation import ServiceRequestProposal
 from app.services.banking import BankService
 
 router = APIRouter(prefix="/v1")
+bearer_auth = HTTPBearer(auto_error=False, scheme_name="bearerAuth")
 
 
 def bank_service(request: Request) -> BankService:
@@ -23,11 +25,14 @@ def bank_service(request: Request) -> BankService:
 
 
 def bank_caller(
+    request: Request,
     settings: Annotated[BankSettings, Depends(get_bank_settings)],
-    authorization: Annotated[str, Header()] = "",
+    credential: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_auth)],
 ) -> str:
+    # FastAPI trims parsed credentials; retain the exact header for comparison and replay scope.
+    authorization = request.headers.get("authorization", "")
     expected = "Bearer " + settings.banking_api_token.get_secret_value()
-    if not compare_digest(authorization.encode(), expected.encode()):
+    if credential is None or not compare_digest(authorization.encode(), expected.encode()):
         raise BankError(401, "unauthorized", "Banking credentials required")
     return hashlib.sha256(authorization.encode()).hexdigest()
 

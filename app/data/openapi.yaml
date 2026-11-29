@@ -118,7 +118,7 @@ paths:
     post:
       tags: [Cases]
       operationId: createCase
-      summary: Create a case. Idempotent
+      summary: Create a case, including a dispute linked to a posted transaction. Idempotent
       parameters: [{$ref: '#/components/parameters/IdempotencyKey'}]
       requestBody:
         required: true
@@ -232,13 +232,26 @@ components:
       required: [customer_id, profile]
       properties:
         customer_id: {type: string}
-        profile: {type: object, additionalProperties: true}
+        profile:
+          type: object
+          additionalProperties: true
+          properties:
+            country: {type: string, enum: [IN, US], description: Country of the synthetic customer}
     AccountList:
       type: object
       required: [customer_id, accounts, loans]
       properties:
         customer_id: {type: string}
-        accounts: {type: array, items: {type: object, additionalProperties: true}}
+        accounts:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              currency: {type: string, enum: [INR, USD]}
+              ledger_balance: {type: integer, description: Posted balance in whole currency units at the fixture snapshot}
+              available_balance: {type: integer, description: Posted balance minus active holds}
+              holds_total: {type: integer, minimum: 0, description: Funds held at the fixture snapshot}
         loans: {type: array, items: {type: object, additionalProperties: true}}
     Transaction:
       type: object
@@ -247,12 +260,13 @@ components:
         txn_id: {type: string}
         account_id: {type: string}
         txn_date: {type: string, format: date}
-        amount: {type: integer, description: INR}
+        amount: {type: integer, description: Whole units of the account currency. Older INR records omit currency.}
+        currency: {type: string, enum: [INR, USD]}
         direction: {type: string, enum: [credit, debit]}
         channel: {type: string}
         narration: {type: string}
         category: {type: string}
-        balance_after: {type: integer}
+        balance_after: {type: integer, description: Posted balance in whole units of the account currency.}
     TransactionPage:
       type: object
       required: [items]
@@ -274,6 +288,7 @@ components:
       properties:
         customer_id: {type: string}
         bureau_status: {type: string, enum: [scored, no_history]}
+        currency: {type: string, enum: [INR, USD]}
         score: {type: integer, nullable: true, minimum: 300, maximum: 900}
         score_date: {type: string, format: date}
         active_tradelines: {type: integer}
@@ -310,6 +325,7 @@ components:
               application_id: {type: string}
               product_id: {type: string}
               requested_amount: {type: integer}
+              currency: {type: string, enum: [INR, USD]}
               tenure_months: {type: integer}
               stage: {type: string, enum: [application_received, documents_pending, income_verification_pending, credit_assessment_in_progress, sanctioned, disbursed, closed]}
               submitted_on: {type: string, format: date}
@@ -320,10 +336,15 @@ components:
       required: [customer_id, category, priority, summary]
       properties:
         customer_id: {type: string, pattern: '^NXC-[0-9]{4}$'}
-        category: {type: string, enum: [LOAN_ENQUIRY, KYC_ISSUE, FEE_WAIVER_REQUEST, COMPLAINT, SUSPECTED_FRAUD, DOCUMENT_ANOMALY, OTHER]}
+        category: {type: string, enum: [LOAN_ENQUIRY, KYC_ISSUE, FEE_WAIVER_REQUEST, COMPLAINT, SUSPECTED_FRAUD, DOCUMENT_ANOMALY, OTHER, TRANSACTION_DISPUTE]}
         priority: {type: string, enum: [LOW, NORMAL, HIGH]}
         summary: {type: string, minLength: 5, maxLength: 1000}
         related_application_id: {type: string, nullable: true}
+        related_transaction_id:
+          type: string
+          nullable: true
+          pattern: '^NXT-[0-9]{6}-[0-9]{4}$'
+          description: Required for TRANSACTION_DISPUTE. It must identify a posted transaction on the customer's account. Omitted for other categories.
         channel: {type: string, enum: [ASSISTANT], default: ASSISTANT}
     Case:
       type: object
@@ -335,6 +356,7 @@ components:
         priority: {type: string}
         status: {type: string, enum: [OPEN, ESCALATED, RESOLVED], description: Server-controlled}
         summary: {type: string}
+        related_transaction_id: {type: string, pattern: '^NXT-[0-9]{6}-[0-9]{4}$'}
         created_at: {type: string, format: date-time}
         notes: {type: array, items: {$ref: '#/components/schemas/Note'}}
         escalation: {type: object, nullable: true, additionalProperties: true}

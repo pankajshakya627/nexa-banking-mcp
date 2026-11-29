@@ -5,6 +5,7 @@ Creates and drops only a fresh banking_smoke_<uuid> database, never the configur
 
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
@@ -13,7 +14,8 @@ import pytest
 
 from app.database.banking import MongoBankStore
 from app.models.banking import BankError, BankSettings
-from tests.test_persistent_bank import CASE, ESCALATION, KEY, NOTE, TOKEN
+from app.services.banking import BankService
+from tests.test_persistent_bank import CASE, ESCALATION, KEY, NOTE, ROOT, TOKEN
 
 
 def test_atlas_restart_concurrency_and_uncertain_commit():
@@ -34,6 +36,16 @@ def test_atlas_restart_concurrency_and_uncertain_commit():
         assert first.db.bank_cases.count_documents({}) == 1
         assert first.db.bank_idempotency.count_documents({}) == 1
         case_id = results[0][0]["case_id"]
+        dispute = {
+            **CASE,
+            "customer_id": "NXC-0037",
+            "category": "TRANSACTION_DISPUTE",
+            "related_transaction_id": "NXT-100037-0003",
+        }
+        dispute_key = KEY + "-dispute"
+        opened, _ = asyncio.run(
+            BankService(first, ROOT).write("synthetic-caller", "/v1/cases", dispute_key, dispute)
+        )
         first.close()
         restarted = MongoBankStore(settings)
         try:
@@ -41,6 +53,13 @@ def test_atlas_restart_concurrency_and_uncertain_commit():
             replay = restarted.execute("synthetic-caller", "/v1/cases", KEY, CASE)
             assert replay[0] == results[0][0] and replay[1]["Idempotent-Replayed"] == "true"
             assert restarted.case(case_id)["case_id"] == case_id
+            dispute_replay, headers = asyncio.run(
+                BankService(restarted, ROOT).write(
+                    "synthetic-caller", "/v1/cases", dispute_key, dispute
+                )
+            )
+            assert dispute_replay == opened and headers["Idempotent-Replayed"] == "true"
+            assert restarted.case_view(restarted.case(opened["case_id"])) == opened
             with pytest.raises(BankError) as changed:
                 restarted.execute(
                     "synthetic-caller",
