@@ -1,20 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import json
+from collections import Counter
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
+import httpx
 import mongomock
 import pytest
 import yaml
 from fastapi.testclient import TestClient
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.banking_main import create_banking_app
 from app.database.banking import MongoBankStore
+from app.mcp.banking_server import build_banking_server
 from app.models.banking import BankError, BankSettings, get_bank_settings
-from app.models.banking_mcp import CaseBody
+from app.models.banking_mcp import CaseBody, write_grant
+from app.models.validation import ValidationAccess
 from app.services.banking import BankService
 
 TOKEN = "synthetic-backend-credential-00000001"
@@ -95,6 +104,13 @@ def test_read_contract_and_secret_boundaries(client):
     spec = yaml.safe_load((ROOT / "openapi.yaml").read_text())
     actual = client.get("/openapi.json").json()
     assert set(spec["paths"]) <= set(actual["paths"])
+    assert actual["components"]["securitySchemes"]["bearerAuth"] == {
+        "type": "http",
+        "scheme": "bearer",
+    }
+    for path in spec["paths"]:
+        for operation in actual["paths"][path].values():
+            assert operation["security"] == [{"bearerAuth": []}]
     for path in ("", "/accounts", "/income", "/bureau-summary", "/kyc-status", "/applications"):
         result = client.get("/v1/customers/NXC-0010" + path)
         assert result.status_code == 200 and result.json()["customer_id"] == "NXC-0010"
@@ -108,10 +124,10 @@ def test_read_contract_and_secret_boundaries(client):
     assert client.get(
         "/v1/accounts/NXA-100001/transactions?from=2100-01-01&to=2100-01-02"
     ).json() == {"items": [], "next_cursor": None}
-    assert (
-        client.get("/v1/customers/NXC-0010", headers={"Authorization": "Bearer wrong"}).status_code
-        == 401
-    )
+    for header in ("Bearer wrong", "bearer " + TOKEN, "Bearer  " + TOKEN, ""):
+        unauthorized = client.get("/v1/customers/NXC-0010", headers={"Authorization": header})
+        assert unauthorized.status_code == 401
+        assert unauthorized.headers["WWW-Authenticate"] == "Bearer"
     assert client.post("/_mock/reset").status_code == 404
     assert client.get("/health", headers={"X-Mock-Fault": "timeout"}).status_code == 400
     assert client.post("/v1/cases", json=CASE).status_code == 400
@@ -157,6 +173,117 @@ def test_all_case_writes_and_replay(client, store):
     )
     assert client.get("/v1/cases/NXCASE-999999").status_code == 404
     assert store.db.raw.bank_cases.count_documents({}) == 1
+
+
+def test_multimarket_fixtures_and_statement_balances(client):
+    customers = json.loads((ROOT / "customers/customers.json").read_text())
+    assert Counter(c["profile"]["country"] for c in customers) == {"IN": 36, "US": 12}
+    assert len({c["customer_id"] for c in customers}) == len(customers)
+    accounts = [a for c in customers for a in c["accounts"]]
+    assert len({a["account_id"] for a in accounts}) == len(accounts)
+    with (ROOT / "customers/transactions.csv").open() as source:
+        rows = list(csv.DictReader(source))
+    assert len({row["txn_id"] for row in rows}) == len(rows)
+    assert {row["account_id"] for row in rows} <= {a["account_id"] for a in accounts}
+    for customer, country, currency, account, local_channel in (
+        ("NXC-0028", "IN", "INR", "NXA-100028", "UPI"),
+        ("NXC-0037", "US", "USD", "NXA-100037", "ACH"),
+    ):
+        profile = client.get(f"/v1/customers/{customer}").json()["profile"]
+        assert profile["country"] == country
+        contact = profile["contact"]
+        assert "X" in contact["phone_masked"] and contact["email_masked"].endswith("@example.com")
+        assert ("pan_masked" in profile, "ssn_masked" in profile) == (
+            country == "IN",
+            country == "US",
+        )
+        owned = client.get(f"/v1/customers/{customer}/accounts").json()["accounts"]
+        primary = next(a for a in owned if a["account_id"] == account)
+        assert primary["currency"] == currency
+        path = f"/v1/accounts/{account}/transactions"
+        posted = client.get(path).json()["items"]
+        assert any(txn["channel"] == local_channel for txn in posted)
+        assert all(txn["currency"] == currency and type(txn["amount"]) is int for txn in posted)
+        assert posted[0]["balance_after"] == primary["ledger_balance"]
+        assert primary["available_balance"] == primary["ledger_balance"] - primary["holds_total"]
+        for newer, older in pairwise(posted):
+            sign = 1 if newer["direction"] == "credit" else -1
+            assert newer["balance_after"] == older["balance_after"] + sign * newer["amount"]
+        first = client.get(path, params={"limit": 1}).json()
+        assert first == {"items": posted[:1], "next_cursor": "1"}
+        assert client.get(path, params={"limit": 1, "cursor": "1"}).json()["items"] == posted[1:2]
+
+
+def test_transaction_dispute_validation_and_replay(client, store):
+    dispute = {**CASE, "customer_id": "NXC-0037", "category": "TRANSACTION_DISPUTE"}
+    txn_id = "NXT-100037-0003"
+    headers = {"Idempotency-Key": KEY}
+    for invalid in (
+        dispute,
+        {**dispute, "related_transaction_id": "bad-format"},
+        {**dispute, "related_transaction_id": "NXT-100037-9999"},
+        {**dispute, "related_transaction_id": "NXT-100028-0003"},
+        {**CASE, "related_transaction_id": txn_id},
+    ):
+        assert client.post("/v1/cases", json=invalid, headers=headers).status_code == 422
+    assert store.db.raw.bank_cases.count_documents({}) == 0
+    assert store.db.raw.bank_idempotency.count_documents({}) == 0
+    payload = {**dispute, "related_transaction_id": txn_id}
+    created = client.post("/v1/cases", json=payload, headers=headers)
+    assert created.status_code == 201 and created.json()["related_transaction_id"] == txn_id
+    replay = client.post("/v1/cases", json=payload, headers=headers)
+    assert replay.json() == created.json() and replay.headers["Idempotent-Replayed"] == "true"
+    conflict = client.post(
+        "/v1/cases", json={**payload, "related_transaction_id": "NXT-100037-0004"}, headers=headers
+    )
+    assert conflict.status_code == 422 and conflict.json()["type"].endswith("idempotency-key-reuse")
+    assert store.db.raw.bank_cases.count_documents({}) == 1
+    assert client.get("/v1/cases/" + created.json()["case_id"]).json() == created.json()
+
+
+def test_us_mcp_statement_and_exact_dispute_grant(client):
+    access = ValidationAccess(customer_ids=frozenset({"NXC-0037"}))
+    payload = CaseBody(
+        customer_id="NXC-0037",
+        category="TRANSACTION_DISPUTE",
+        priority="NORMAL",
+        summary="Synthetic duplicate purchase",
+        related_transaction_id="NXT-100037-0003",
+    ).model_dump(mode="json")
+    arguments = {"payload": payload, "idempotency_key": KEY}
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app),
+            base_url="http://bank/",
+            headers=client.headers,
+        ) as http:
+            server = build_banking_server(http, access, write_grant("create_case", arguments))
+            async with Client(server) as mcp:
+                read = {"customer_id": "NXC-0037", "account_id": "NXA-100037", "limit": 1}
+                result = await mcp.call_tool("list_transactions", {"request": read})
+                assert result.structured_content["body"]["items"][0]["currency"] == "USD"
+                with pytest.raises(ToolError, match="Account access"):
+                    await mcp.call_tool(
+                        "list_transactions", {"request": {**read, "account_id": "NXA-100028"}}
+                    )
+                with pytest.raises(ToolError, match="exact application-issued write grant"):
+                    await mcp.call_tool(
+                        "create_case",
+                        {
+                            "request": {
+                                **arguments,
+                                "payload": {**payload, "related_transaction_id": "NXT-100037-0004"},
+                            }
+                        },
+                    )
+                result = await mcp.call_tool("create_case", {"request": arguments})
+                assert result.structured_content["status_code"] == 201
+                assert result.structured_content["body"]["related_transaction_id"] == (
+                    "NXT-100037-0003"
+                )
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

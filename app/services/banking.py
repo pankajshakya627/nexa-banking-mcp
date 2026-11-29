@@ -18,8 +18,13 @@ class BankService:
         self.customers = {
             c["customer_id"]: c for c in json.loads((root / "customers/customers.json").read_text())
         }
+        self.accounts = {
+            account["account_id"]: (customer_id, account.get("currency"))
+            for customer_id, customer in self.customers.items()
+            for account in customer["accounts"]
+        }
         with (root / "customers/transactions.csv").open() as stream:
-            self.transactions = list(csv.DictReader(stream))
+            self.transactions = {row["txn_id"]: row for row in csv.DictReader(stream)}
 
     def customer(self, customer_id: str, operation: str) -> dict[str, Any]:
         c = self.customers.get(customer_id)
@@ -66,14 +71,14 @@ class BankService:
     def transaction_page(
         self, account: str, start: str | None, end: str | None, limit: int, cursor: str | None
     ) -> dict[str, Any]:
-        if not any(
-            a["account_id"] == account for c in self.customers.values() for a in c["accounts"]
-        ):
+        if account not in self.accounts:
             raise BankError(404, "not-found", "Account not found")
+        currency = self.accounts[account][1]
+        currency_field = {"currency": currency} if currency else {}
         rows = sorted(
             [
                 r
-                for r in self.transactions
+                for r in self.transactions.values()
                 if r["account_id"] == account
                 and (start is None or r["txn_date"] >= start)
                 and (end is None or r["txn_date"] <= end)
@@ -83,7 +88,12 @@ class BankService:
         )
         offset = int(cursor or "0")
         items = [
-            {**r, "amount": int(r["amount"]), "balance_after": int(r["balance_after"])}
+            {
+                **r,
+                **currency_field,
+                "amount": int(r["amount"]),
+                "balance_after": int(r["balance_after"]),
+            }
             for r in rows[offset : offset + limit]
         ]
         return {
@@ -96,6 +106,16 @@ class BankService:
     ) -> tuple[dict[str, Any], dict[str, str]]:
         if path in ("/v1/cases", "/v1/service-requests"):
             self.customer(body["customer_id"], "profile")
+        if path == "/v1/cases" and body.get("category") == "TRANSACTION_DISPUTE":
+            transaction = self.transactions.get(body["related_transaction_id"])
+            if (
+                transaction is None
+                or self.accounts.get(transaction["account_id"], (None, None))[0]
+                != body["customer_id"]
+            ):
+                raise BankError(
+                    422, "validation-error", "Selected transaction must belong to the customer"
+                )
         if path == "/v1/service-requests" and body["request_type"] in {
             "INTEREST_CERTIFICATE",
             "OPT_IN_CIR_2026_07_PART_PREPAY",

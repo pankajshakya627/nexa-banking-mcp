@@ -28,6 +28,90 @@ PROPOSAL = {
 KEY = "test-operation-key-001"
 
 
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize(
+    "tool", ["create_case", "add_case_note", "escalate_case", "create_service_request"]
+)
+def test_operator_writes_require_human_approval_even_with_a_static_grant(bank, tool, accepted):
+    async def run():
+        approvals = []
+
+        async def approve(name, arguments):
+            approvals.append((name, json.loads(arguments)))
+            return accepted
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=bank.app),
+            base_url="http://bank/",
+            headers={"Authorization": "Bearer synthetic"},
+        ) as http:
+            payload = {
+                "customer_id": "NXC-0010",
+                "category": "COMPLAINT",
+                "priority": "NORMAL",
+                "summary": "Synthetic approval check",
+                "related_application_id": None,
+                "channel": "ASSISTANT",
+            }
+            seed = await http.post(
+                "v1/cases", json=payload, headers={"Idempotency-Key": "seed-case-key-0001"}
+            )
+            case_id = seed.json()["case_id"]
+            requests = {
+                "create_case": {"payload": payload, "idempotency_key": KEY},
+                "add_case_note": {
+                    "customer_id": "NXC-0010",
+                    "case_id": case_id,
+                    "payload": {"text": "Synthetic approved note"},
+                    "idempotency_key": KEY,
+                },
+                "escalate_case": {
+                    "customer_id": "NXC-0010",
+                    "case_id": case_id,
+                    "payload": {
+                        "reason": "COMPLAINT",
+                        "summary": "Synthetic escalation",
+                        "preferred_contact": "CALLBACK",
+                    },
+                    "idempotency_key": KEY,
+                },
+                "create_service_request": ServiceWrite.model_validate(
+                    {"payload": PROPOSAL, "idempotency_key": KEY}
+                ).model_dump(mode="json"),
+            }
+            arguments = requests[tool]
+            before = bank.COUNTERS.copy()
+            server = banking_server.build_banking_server(
+                http, ACCESS, write_grant(tool, arguments), approval_provider=approve
+            )
+            async with Client(server) as client:
+                await client.call_tool(
+                    "get_customer_profile", {"request": {"customer_id": "NXC-0010"}}
+                )
+                assert approvals == []
+                with pytest.raises(ToolError, match="Customer access"):
+                    await client.call_tool(
+                        "create_case",
+                        {
+                            "request": {
+                                "payload": {**payload, "customer_id": "NXC-0023"},
+                                "idempotency_key": KEY,
+                            }
+                        },
+                    )
+                assert approvals == []
+                if accepted:
+                    result = await client.call_tool(tool, {"request": arguments})
+                    assert result.structured_content["status_code"] == 201
+                else:
+                    with pytest.raises(ToolError, match="not approved"):
+                        await client.call_tool(tool, {"request": arguments})
+                    assert bank.COUNTERS == before
+            assert approvals == [(tool, arguments)]
+
+    asyncio.run(run())
+
+
 @pytest.fixture
 def bank():
     name = "mcp_bank_" + uuid4().hex
@@ -93,11 +177,16 @@ def test_all_read_tools_scope_ownership_and_pagination(bank) -> None:
 
 
 def test_write_grants_replay_conflicts_and_all_case_tools(bank) -> None:
+    async def require_adapter_scope(request: httpx.Request) -> None:
+        if request.url.path.startswith("/v1/cases/"):
+            assert request.url.params.get("customer_id") == "NXC-0010"
+
     async def run() -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=bank.app),
             base_url="http://bank/",
             headers={"Authorization": "Bearer synthetic"},
+            event_hooks={"request": [require_adapter_scope]},
         ) as http:
 
             async def call(name, arguments):

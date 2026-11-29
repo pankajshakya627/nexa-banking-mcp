@@ -22,18 +22,30 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.models.banking_mcp import CaseBody
+
 ROOT = Path(os.environ.get("NEXA_DATA", Path(__file__).resolve().parents[2] / "app/data"))
 CUSTOMERS = {
     c["customer_id"]: c for c in json.loads((ROOT / "customers" / "customers.json").read_text())
 }
+ACCOUNT_OWNER = {a["account_id"]: cid for cid, c in CUSTOMERS.items() for a in c["accounts"]}
+ACCOUNT_CURRENCY = {
+    a["account_id"]: a["currency"]
+    for c in CUSTOMERS.values()
+    for a in c["accounts"]
+    if "currency" in a
+}
 TXNS: dict[str, list[dict]] = {}
 with (ROOT / "customers" / "transactions.csv").open() as stream:
-    for row in csv.DictReader(stream):
-        row["amount"] = int(row["amount"])
-        row["balance_after"] = int(row["balance_after"])
-        TXNS.setdefault(row["account_id"], []).append(row)
-
-ACCOUNT_OWNER = {a["account_id"]: cid for cid, c in CUSTOMERS.items() for a in c["accounts"]}
+    for record in csv.DictReader(stream):
+        row = {
+            **record,
+            "amount": int(record["amount"]),
+            "balance_after": int(record["balance_after"]),
+        }
+        if currency := ACCOUNT_CURRENCY.get(row["account_id"]):
+            row["currency"] = currency
+        TXNS.setdefault(record["account_id"], []).append(row)
 
 # ---- mutable state (reset with POST /_mock/reset)
 CASES: dict[str, dict] = {}
@@ -302,35 +314,6 @@ def get_apps(customerId: str, _: str = Depends(auth)):
 
 
 # ------------------------------------------------------------------ idempotent writes
-class CaseCreate(BaseModel):
-    """Validated case create contract.
-
-    Attributes:
-        customer_id: Synthetic customer identifier within the authorized scope.
-        category: Category retained by this contract.
-        priority: Priority retained by this contract.
-        summary: Safe concise description of the synthetic banking case.
-        related_application_id: Related application id retained by this contract.
-        channel: Channel retained by this contract.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-    customer_id: str = Field(pattern=r"^NXC-[0-9]{4}$")
-    category: Literal[
-        "LOAN_ENQUIRY",
-        "KYC_ISSUE",
-        "FEE_WAIVER_REQUEST",
-        "COMPLAINT",
-        "SUSPECTED_FRAUD",
-        "DOCUMENT_ANOMALY",
-        "OTHER",
-    ]
-    priority: Literal["LOW", "NORMAL", "HIGH"]
-    summary: str = Field(min_length=5, max_length=1000)
-    related_application_id: str | None = None
-    channel: Literal["ASSISTANT"] = "ASSISTANT"
-
-
 class NoteCreate(BaseModel):
     """Validated note create contract.
 
@@ -492,18 +475,23 @@ async def create_case(request: Request, token: str = Depends(auth)):
         Result matching the documented request or adapter contract.
     """
 
-    def create_case_record(p: CaseCreate):
+    def create_case_record(p: CaseBody):
         cust(p.customer_id)
+        if p.related_transaction_id and not any(
+            row["txn_id"] == p.related_transaction_id
+            for account_id, rows in TXNS.items()
+            if ACCOUNT_OWNER.get(account_id) == p.customer_id
+            for row in rows
+        ):
+            raise ProblemError(
+                422, "validation-error", "Selected transaction must belong to the customer"
+            )
         COUNTERS["case"] += 1
         cid = f"NXCASE-{COUNTERS['case']:06d}"
         CASES[cid] = {
             "case_id": cid,
-            "customer_id": p.customer_id,
-            "category": p.category,
-            "priority": p.priority,
+            **p.model_dump(mode="json", exclude={"channel"}),
             "status": "OPEN",
-            "summary": p.summary,
-            "related_application_id": p.related_application_id,
             "created_at": now(),
             "notes": [],
             "escalation": None,
@@ -511,7 +499,7 @@ async def create_case(request: Request, token: str = Depends(auth)):
         }
         return 201, _case_view(CASES[cid]), {"ETag": f'"{cid}-1"'}
 
-    return await run_idempotent(request, token, CaseCreate, create_case_record)
+    return await run_idempotent(request, token, CaseBody, create_case_record)
 
 
 def _case_view(c: dict) -> dict:

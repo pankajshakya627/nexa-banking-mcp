@@ -22,6 +22,7 @@ from key_value.aio.stores.filetree import (
 )
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
 from mcp.shared.exceptions import MCPError
+from mcp.types import LATEST_PROTOCOL_VERSION
 from pydantic import BaseModel
 
 from app.core.config import MCPSettings
@@ -80,6 +81,28 @@ def mcp_http_client(
         auth=auth,
         **{**kwargs, "follow_redirects": False},
     )
+
+
+async def gateway_requires_oauth(settings: MCPSettings) -> bool:
+    """Check that Horizon challenges an unsigned MCP initialization before sending any scope."""
+    async with httpx.AsyncClient(timeout=settings.agent_http_timeout_seconds) as client:
+        response = await client.post(
+            str(settings.banking_mcp_url),
+            headers={"Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": LATEST_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "NexaBank Swagger", "version": "1.0"},
+                },
+            },
+        )
+    return response.status_code == 401 and response.headers.get(
+        "www-authenticate", ""
+    ).lower().startswith("bearer")
 
 
 class BankingMCPTransport(httpx.AsyncBaseTransport):
